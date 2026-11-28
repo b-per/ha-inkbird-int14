@@ -10,6 +10,7 @@ from bleak import BleakClient
 from bleak.backends.device import BLEDevice
 from bleak_retry_connector import establish_connection
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .auth import AUTH_CHALLENGE_REQUEST, auth_ack_ok, auth_challenge_from_frame, build_auth_response
@@ -32,6 +33,7 @@ from .models import (
     AUTH_MODE_SCAN_ONLY,
     DEFAULT_MODEL,
     MODEL_INT11I_B,
+    MODEL_INT11S_B,
     MODEL_INT12_BW,
     MODEL_INT12E_BW,
     MODEL_INT14S_BW,
@@ -39,9 +41,11 @@ from .models import (
     model_profile,
 )
 from .protocol import (
+    INT11S_SETTINGS_QUERY,
     build_calibration_command,
     build_calibration_dp_value,
     build_display_light_command,
+    build_int11s_settings_command,
     build_int14s_lan_target_dp_value,
     build_pre_alarm_command,
     build_pre_alarm_dp_value,
@@ -60,11 +64,14 @@ from .protocol import (
     parse_cloud_dps,
     parse_int11i_battery_payload,
     parse_int11i_temperature_payload,
+    parse_int11s_battery_payload,
+    parse_int11s_settings,
     parse_int12_ble_notification,
     parse_int14s_lan_dps,
     parse_int14s_lan_target_dp_value,
     parse_multisensor_temperature_payload,
     parse_notification,
+    split_frames,
     target_mode_after_threshold_write,
     timer_epoch_values_plausible,
 )
@@ -73,12 +80,13 @@ _LOGGER = logging.getLogger(__name__)
 
 NOTIFY_UUIDS = {LIVE_UUID, WRITE_UUID, STATE_UUID, BATTERY_UUID}
 READ_ON_CONNECT_UUIDS = (LIVE_UUID, WRITE_UUID, STATE_UUID, BATTERY_UUID)
+BLE_DISCONNECT_CALLBACK_MODELS = {MODEL_INT11S_B, MODEL_INT12_BW}
 SESSION_SECONDS = 20
 RECONNECT_DELAY_SECONDS = 25
 CONTINUOUS_GATT_RECONNECT_DELAY_SECONDS = 5
-INT12_SUBSCRIBE_TIMEOUT_SECONDS = 30
-INT12_READ_TIMEOUT_SECONDS = 10
-INT12_DISCONNECT_TIMEOUT_SECONDS = 10
+BLE_SESSION_SETUP_TIMEOUT_SECONDS = 30
+CONTINUOUS_GATT_READ_TIMEOUT_SECONDS = 10
+BLE_DISCONNECT_TIMEOUT_SECONDS = 10
 WRITE_RETRY_DELAY_SECONDS = 1.0
 AUTH_TIMEOUT_SECONDS = 3.0
 BATTERY_STALE_SECONDS = 6 * 60 * 60
@@ -124,6 +132,11 @@ class Int14Runtime:
         self._ble_disconnected = asyncio.Event()
         self._auth_challenge_event = asyncio.Event()
         self._auth_ack_event = asyncio.Event()
+        self._int11s_settings_lock = asyncio.Lock()
+        self._int11s_settings_client: BleakClient | None = None
+        self._int11s_settings_packets: asyncio.Queue[bytes] = asyncio.Queue(maxsize=32)
+        self.int11s_food_target_c: float | None = None
+        self.int11s_pre_alert_c: float | None = None
         self._refresh_transport_state(notify=False)
 
     @property
@@ -295,8 +308,8 @@ class Int14Runtime:
                             continue
                         self._client = client
                         self._set_ble_connected(True)
-                        if self.profile.key == MODEL_INT12_BW:
-                            await asyncio.wait_for(self._subscribe(client), INT12_SUBSCRIBE_TIMEOUT_SECONDS)
+                        if self.profile.key in BLE_DISCONNECT_CALLBACK_MODELS:
+                            await asyncio.wait_for(self._subscribe(client), BLE_SESSION_SETUP_TIMEOUT_SECONDS)
                         else:
                             await self._subscribe(client)
                         if self.request_init_on_connect:
@@ -305,13 +318,15 @@ class Int14Runtime:
                     finally:
                         try:
                             if client.is_connected:
-                                if self.profile.key == MODEL_INT12_BW:
-                                    await asyncio.wait_for(client.disconnect(), INT12_DISCONNECT_TIMEOUT_SECONDS)
+                                if self.profile.key in BLE_DISCONNECT_CALLBACK_MODELS:
+                                    await asyncio.wait_for(client.disconnect(), BLE_DISCONNECT_TIMEOUT_SECONDS)
                                 else:
                                     await client.disconnect()
                         finally:
                             if self._client is client:
                                 self._client = None
+                            if self._int11s_settings_client is client:
+                                self._int11s_settings_client = None
                             self._set_ble_connected(False)
                 await self._sleep_or_mode_change(self._ble_reconnect_delay_seconds)
             except asyncio.CancelledError:
@@ -354,7 +369,7 @@ class Int14Runtime:
         from homeassistant.components import bluetooth
 
         device = bluetooth.async_ble_device_from_address(self.hass, self.address, connectable=True)
-        if self.profile.key == MODEL_INT12_BW:
+        if self.profile.key in BLE_DISCONNECT_CALLBACK_MODELS:
             self.data["ble_last_connect_attempt_epoch_s"] = int(time.time())
             disconnected = asyncio.Event()
 
@@ -365,7 +380,7 @@ class Int14Runtime:
             try:
                 if device is None:
                     self.data["ble_last_connect_error"] = "device_not_seen"
-                    raise RuntimeError("INT-12-BW is not visible to a connectable Home Assistant Bluetooth scanner")
+                    raise RuntimeError(f"{self.profile.app_model} is not visible to a connectable Home Assistant Bluetooth scanner")
                 # Return after one timeout/connect error, then ask HA for a fresh
                 # device on the next cycle. The connector still handles transient errors.
                 client = await establish_connection(
@@ -385,7 +400,8 @@ class Int14Runtime:
         return await establish_connection(BleakClient, device, self.profile.app_model, max_attempts=4, timeout=20.0)
 
     async def _listen(self, client: BleakClient) -> None:
-        if self.profile.key == MODEL_INT12_BW:
+        if self.profile.key in BLE_DISCONNECT_CALLBACK_MODELS:
+            uuids = (LIVE_UUID, BATTERY_UUID) if self.profile.key == MODEL_INT11S_B else (LIVE_UUID, STATE_UUID, BATTERY_UUID)
             disconnected = self._ble_disconnected
             while client.is_connected and self.ble_enabled:
                 try:
@@ -394,7 +410,8 @@ class Int14Runtime:
                 except asyncio.TimeoutError:
                     pass
                 if client.is_connected and self.ble_enabled:
-                    await asyncio.wait_for(self._read_values(client, (LIVE_UUID, STATE_UUID, BATTERY_UUID)), INT12_READ_TIMEOUT_SECONDS)
+                    async with self._int11s_settings_lock:
+                        await asyncio.wait_for(self._read_values(client, uuids), CONTINUOUS_GATT_READ_TIMEOUT_SECONDS)
             return
         if self.profile.continuous_gatt_polling:
             while client.is_connected and self.ble_enabled:
@@ -407,6 +424,15 @@ class Int14Runtime:
             await asyncio.sleep(1)
 
     async def _subscribe(self, client: BleakClient) -> None:
+        if self.profile.key == MODEL_INT11S_B:
+            await self._read_initial_values(client)
+            if self._client is client:
+                try:
+                    async with self._int11s_settings_lock, asyncio.timeout(8):
+                        await self._init_int11s_settings(client)
+                except Exception as exc:  # noqa: BLE001
+                    _LOGGER.debug("INT-11S-B settings unavailable: %s", exc)
+            return
         for service in client.services:
             if not service.uuid.lower().startswith("0000ff00"):
                 continue
@@ -426,8 +452,81 @@ class Int14Runtime:
         await self._request_auth(client)
         await self._read_initial_values(client)
 
+    @property
+    def int11s_settings_available(self) -> bool:
+        client = self._int11s_settings_client
+        return bool(client is not None and client is self._client and client.is_connected and self.int11s_food_target_c is not None)
+
+    def _clear_int11s_settings_packets(self) -> None:
+        while not self._int11s_settings_packets.empty():
+            self._int11s_settings_packets.get_nowait()
+
+    async def _init_int11s_settings(self, client: BleakClient) -> None:
+        self._clear_int11s_settings_packets()
+
+        def on_packet(_sender, data: bytearray) -> None:
+            if self._client is client and not self._int11s_settings_packets.full():
+                self._int11s_settings_packets.put_nowait(bytes(data))
+
+        await client.start_notify(WRITE_UUID, on_packet)
+        await client.write_gatt_char(WRITE_UUID, AUTH_CHALLENGE_REQUEST, response=False)
+        while (challenge := auth_challenge_from_frame(await self._int11s_settings_packets.get())) is None:
+            pass
+        await client.write_gatt_char(WRITE_UUID, build_auth_response(challenge), response=False)
+        while (ack := auth_ack_ok(await self._int11s_settings_packets.get())) is None:
+            pass
+        if not ack:
+            raise HomeAssistantError("The INT-11S-B rejected Bluetooth authentication")
+        await self._read_int11s_settings(client)
+        self._int11s_settings_client = client
+        self._notify_listeners()
+
+    async def _read_int11s_settings(self, client: BleakClient) -> tuple[bytes, bytes, int]:
+        self._clear_int11s_settings_packets()
+        await client.write_gatt_char(WRITE_UUID, INT11S_SETTINGS_QUERY, response=False)
+        settings: dict[str, bytes | int] = {}
+        while True:
+            settings.update(parse_int11s_settings(await self._int11s_settings_packets.get()))
+            food, ambient, advance = (settings.get(key) for key in ("food", "ambient", "advance"))
+            if isinstance(food, bytes) and isinstance(ambient, bytes) and isinstance(advance, int):
+                break
+        target_f_hundredths = int.from_bytes(food[3:5], "little", signed=True)
+        self.int11s_food_target_c = (target_f_hundredths - 3200) / 180 if food[2] == 0x10 else None
+        self.int11s_pre_alert_c = advance / 1.8
+        self._notify_listeners()
+        return food, ambient, advance
+
+    async def write_int11s_settings(self, *, target_c: float | None = None, pre_alert_c: float | None = None) -> None:
+        async with self._int11s_settings_lock:
+            client = self._int11s_settings_client
+            if client is None or not self.int11s_settings_available:
+                raise HomeAssistantError("Connect to the INT-11S-B and set a high food target in the Inkbird app first")
+            try:
+                async with asyncio.timeout(10):
+                    food, ambient, advance = await self._read_int11s_settings(client)
+                    if pre_alert_c is not None:
+                        advance = round(pre_alert_c * 1.8)
+                    payload = build_int11s_settings_command(food, ambient, advance, target_c=target_c)
+                    characteristic = client.services.get_characteristic(WRITE_UUID)
+                    if characteristic is None:
+                        raise HomeAssistantError("The INT-11S-B settings characteristic is missing")
+                    if characteristic.max_write_without_response_size >= len(payload):
+                        await client.write_gatt_char(characteristic, payload, response=False)
+                    else:
+                        for frame in split_frames(payload, strict=True):
+                            await client.write_gatt_char(characteristic, bytes((len(frame),)) + frame, response=False)
+                    confirmed_food, _, confirmed_advance = await self._read_int11s_settings(client)
+                    sent_food = split_frames(payload, strict=True)[0]
+                    if confirmed_food[2:7] != sent_food[2:7] or confirmed_advance != advance:
+                        raise HomeAssistantError("The INT-11S-B did not confirm the requested settings")
+            except HomeAssistantError:
+                raise
+            except Exception as exc:
+                raise HomeAssistantError(f"Could not confirm the INT-11S-B settings: {exc or type(exc).__name__}") from exc
+
     async def _read_initial_values(self, client: BleakClient) -> None:
-        await self._read_values(client, READ_ON_CONNECT_UUIDS)
+        uuids = (LIVE_UUID, BATTERY_UUID) if self.profile.key == MODEL_INT11S_B else READ_ON_CONNECT_UUIDS
+        await self._read_values(client, uuids)
 
     async def _read_values(self, client: BleakClient, uuids: tuple[str, ...]) -> None:
         for uuid in uuids:
@@ -762,7 +861,9 @@ class Int14Runtime:
             "hex": value.hex()[:BLE_DIAGNOSTIC_HEX_LIMIT],
         }
         if uuid.lower() == LIVE_UUID:
-            candidate = parse_multisensor_temperature_payload(value, self.profile.physical_probe_count)
+            candidate = parse_multisensor_temperature_payload(
+                value, self.profile.physical_probe_count, includes_base_temperature=self.profile.key != MODEL_INT11S_B
+            )
             if candidate is not None:
                 item["multisensor_candidate"] = candidate
         return item
@@ -1402,23 +1503,30 @@ class Int14Runtime:
             if len(notifications) < BLE_DIAGNOSTIC_MAX_NOTIFICATIONS:
                 notifications.append(self._ble_diagnostic_value(sender_text, raw))
                 self.data["ble_write_validation_notification_count"] = len(notifications)
-        if challenge := auth_challenge_from_frame(raw):
+        if self.profile.key != MODEL_INT11S_B and (challenge := auth_challenge_from_frame(raw)):
             response = build_auth_response(challenge)
             self.data["last_ble_auth_challenge_epoch_s"] = int(time.time())
             self.data["last_ble_auth_challenge_len"] = len(challenge)
             self.data["last_ble_auth_response_len"] = len(response)
             self._auth_challenge_event.set()
             self.hass.async_create_task(self._send_auth_response(response))
-        if (ok := auth_ack_ok(raw)) is not None:
+        if self.profile.key != MODEL_INT11S_B and (ok := auth_ack_ok(raw)) is not None:
             self.data["ble_auth_ok"] = ok
             self.data["last_ble_auth_ack_epoch_s"] = int(time.time())
             self.data["last_ble_auth_ack_hex"] = raw.hex()
             if ok:
                 self.data["last_ble_auth_error"] = None
             self._auth_ack_event.set()
-        parsed = parse_int12_ble_notification(raw, sender_text) if self.profile.key == MODEL_INT12_BW else parse_notification(raw)
-        if self.profile.key in {MODEL_INT12E_BW, MODEL_INT14S_BW} and "ff01" in sender_text:
-            current = parse_multisensor_temperature_payload(raw, self.profile.physical_probe_count)
+        if self.profile.key == MODEL_INT11S_B:
+            parsed = {"raw_hex": raw.hex(), "frames": []}
+        elif self.profile.key == MODEL_INT12_BW:
+            parsed = parse_int12_ble_notification(raw, sender_text)
+        else:
+            parsed = parse_notification(raw)
+        if self.profile.key in {MODEL_INT11S_B, MODEL_INT12E_BW, MODEL_INT14S_BW} and "ff01" in sender_text:
+            current = parse_multisensor_temperature_payload(
+                raw, self.profile.physical_probe_count, includes_base_temperature=self.profile.supports_base_temperature
+            )
             if current:
                 parsed["frames"].append(
                     {
@@ -1427,13 +1535,18 @@ class Int14Runtime:
                         **current,
                     }
                 )
-        elif self.profile.key == MODEL_INT12E_BW and "2a19" in sender_text:
-            battery = parse_battery_payload(raw, self.profile.physical_probe_count)
+        elif self.profile.key in {MODEL_INT11S_B, MODEL_INT12E_BW} and "2a19" in sender_text:
+            if self.profile.key == MODEL_INT11S_B:
+                battery = parse_int11s_battery_payload(raw)
+                transport = "raw_2a19_int11s"
+            else:
+                battery = parse_battery_payload(raw, self.profile.physical_probe_count)
+                transport = "raw_2a19_int12e"
             if battery:
                 parsed["frames"].append(
                     {
                         "name": "battery_candidate",
-                        "transport": "raw_2a19_int12e",
+                        "transport": transport,
                         "raw_hex": raw.hex(),
                         **battery,
                     }
@@ -1492,7 +1605,10 @@ class Int14Runtime:
                 if idx > self.probe_count:
                     continue
                 self.data[f"probe_{idx}_battery"] = value
-            self._classify_battery_report()
+            if self.profile.key == MODEL_INT11S_B:
+                self.data["battery_report_quality"] = "fresh"
+            else:
+                self._classify_battery_report()
         elif frame.get("name") == "state_candidate":
             self.data["last_transport"] = frame.get("transport")
             self.data["base_charging"] = frame.get("base_charging")

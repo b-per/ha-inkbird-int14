@@ -151,6 +151,39 @@ def build_pre_alarm_command(probe: int, advance_values: list[int]) -> bytes:
     return frame_bytes(raw)
 
 
+INT11S_SETTINGS_QUERY = bytes.fromhex("0202010202100124")
+
+
+def parse_int11s_settings(raw: bytes) -> dict[str, bytes | int]:
+    """Read the case's target records and whole Fahrenheit pre-alert offset."""
+    settings: dict[str, bytes | int] = {}
+    for frame in split_frames(raw, strict=True):
+        if len(frame) == 13 and frame[0] == 0x02:
+            if frame[1] == 0x01:
+                settings["food"] = frame
+            elif frame[1] == 0x10:
+                settings["ambient"] = frame
+        elif len(frame) == 6 and frame[:2] == b"\x24\x0f":
+            settings["advance"] = frame[2]
+    return settings
+
+
+def build_int11s_settings_command(food: bytes, ambient: bytes, advance_f: int, *, target_c: float | None = None) -> bytes:
+    """Preserve the case's settings outside the requested high target or offset."""
+    if food[:3] != b"\x02\x01\x10" or len(food) != 13:
+        raise ValueError("Set a high food target in the Inkbird app first")
+    if ambient[:2] != b"\x02\x10" or len(ambient) != 13:
+        raise ValueError("The case's ambient target record is missing")
+    if not 0 <= advance_f <= 255:
+        raise ValueError("The pre-alert offset is out of range")
+    if target_c is not None:
+        # The app writes the same value in both fields in high target mode.
+        target = round(target_c * 180 + 3200).to_bytes(2, "little", signed=True)
+        food = food[:3] + target * 2 + food[7:]
+    advance = bytes((0x23, 0x01, advance_f)) + bytes(7)
+    return bytes((len(food), 1)) + food[1:] + bytes((len(ambient), 1)) + ambient[1:] + bytes((len(advance),)) + advance
+
+
 def build_timer_command(probe: int, start_epoch_s: int, end_epoch_s: int, *, count_down: bool) -> bytes:
     flags = probe_mask(probe)
     if not count_down:
@@ -461,9 +494,9 @@ def parse_int12_ble_notification(raw: bytes, characteristic: str) -> dict[str, A
     return result
 
 
-def parse_multisensor_temperature_payload(raw: bytes, probe_count: int) -> dict[str, Any] | None:
-    """Decode the INT-14S FF01 probe blocks confirmed by the vendor app parser."""
-    if probe_count < 1 or len(raw) != probe_count * 13 + 2:
+def parse_multisensor_temperature_payload(raw: bytes, probe_count: int, *, includes_base_temperature: bool = True) -> dict[str, Any] | None:
+    """Decode FF01 probe blocks and an optional station temperature."""
+    if probe_count < 1 or len(raw) != probe_count * 13 + (2 if includes_base_temperature else 0):
         return None
     probes = []
     for probe_index in range(probe_count):
@@ -485,14 +518,14 @@ def parse_multisensor_temperature_payload(raw: bytes, probe_count: int) -> dict[
                 "status": block[12],
             }
         )
-    base_temp = le_i16(raw[-2:])
+    base_temp = le_i16(raw[-2:]) if includes_base_temperature else None
     return {
         "probe_block_length": 13,
         "temperature_slots_per_probe": 6,
         "mapped_temperature_channels_per_probe": 5,
         "probes": probes,
         "base_temp_raw": base_temp,
-        "base_temp_f_tenths": None if abs(base_temp) in SENTINELS or base_temp >= 1310 else base_temp,
+        "base_temp_f_tenths": None if base_temp is None or abs(base_temp) in SENTINELS or base_temp >= 1310 else base_temp,
     }
 
 
@@ -680,6 +713,17 @@ def parse_int11i_battery_payload(raw: bytes) -> dict[str, Any] | None:
     return {
         "base_power": None if raw[0] == 0x7F else min(raw[0], 100),
         "probe_battery": {1: None if raw[1] == 0x7F else min(raw[1], 100)},
+    }
+
+
+def parse_int11s_battery_payload(raw: bytes) -> dict[str, Any] | None:
+    """Decode case and probe percentages from the five-byte 2A19 value."""
+    if len(raw) != 5:
+        return None
+    case, probe = raw[:2]
+    return {
+        "base_power": case if case <= 100 else None,
+        "probe_battery": {1: probe if probe <= 100 else None},
     }
 
 
